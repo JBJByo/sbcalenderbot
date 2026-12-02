@@ -1,14 +1,101 @@
 // 실행 명령은 node index.js. 감시 프로세스와 Discord 봇은 같은 Railway 서비스에서 실행된다.
+const ALERT_CHANNEL_ID = '1519650512243261460';
 const WORKER_FLAG = '--schedule-bot-worker';
 if (process.argv.includes(WORKER_FLAG) && process.send) {
-    // 감시 프로세스가 사라지면 고아 봇이 남아 이중 로그인하지 않도록 한다.
     process.once('disconnect', () => process.exit(1));
     startBot();
 } else {
     startSupervisor();
 }
 
+function discordNoticeSender(token, rawUrl) {
+    const channelUrl = `https://discord.com/api/v10/channels/${ALERT_CHANNEL_ID}/messages`;
+    let webhook = null;
+    if (rawUrl) {
+        try {
+            const url = new URL(rawUrl);
+            if (url.protocol === 'https:' && ['discord.com', 'discordapp.com', 'canary.discord.com', 'ptb.discord.com'].includes(url.hostname)
+                && /^\/api\/(?:v\d+\/)?webhooks\/\d+\/[\w-]+\/?$/.test(url.pathname) && !url.username && !url.password && !url.port) {
+                webhook = url.origin + url.pathname;
+            }
+        } catch { /* 환경변수 오타가 있어도 봇 토큰으로 보내는 경로는 동작한다. */ }
+        if (!webhook) console.error('BOT_REPORT: ALERT_WEBHOOK_URL 설정을 확인하세요.');
+    }
+    if (!token && !webhook) return () => {};
+    let queue = Promise.resolve();
+    let backlog = 0;
+    const recent = new Map();
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    async function sendWithWebhook(body, signal) {
+        // 웹후크를 다른 채널로 이동했을 수도 있으므로 매번 대상 채널을 확인한다.
+        const info = await fetch(webhook, {redirect:'error', signal});
+        if (!info.ok) return info;
+        if ((await info.json()).channel_id !== ALERT_CHANNEL_ID) {
+            throw new Error('alert_webhook_channel_mismatch');
+        }
+        return fetch(webhook, {method:'POST', redirect:'error', signal,
+            headers:{'Content-Type':'application/json'}, body});
+    }
+    async function deliver(content) {
+        const body = JSON.stringify({content, allowed_mentions:{parse:[]}});
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 5000);
+            let delay = 1000 * attempt;
+            try {
+                let response;
+                if (token) {
+                    response = await fetch(channelUrl, {method:'POST', redirect:'error', signal:controller.signal,
+                        headers:{'Content-Type':'application/json', Authorization:'Bot ' + token}, body});
+                }
+                if (webhook && (!response || [401, 403, 404].includes(response.status))) {
+                    response = await sendWithWebhook(body, controller.signal);
+                }
+                if (response.ok) return;
+                console.error(JSON.stringify({event:'alert_delivery_failed', status:response.status, attempt}));
+                if (response.status !== 429 && response.status < 500) return;
+                const retryAfter = Number(response.headers.get('retry-after'));
+                if (retryAfter > 60) return;
+                if (retryAfter > 0) delay = retryAfter * 1000;
+            } catch (error) {
+                if (error.message === 'alert_webhook_channel_mismatch') {
+                    console.error(JSON.stringify({event:'alert_delivery_failed', code:error.message, channel:ALERT_CHANNEL_ID}));
+                    return;
+                }
+                console.error(JSON.stringify({event:'alert_delivery_failed', code:error.name, attempt}));
+            } finally { clearTimeout(timer); }
+            if (attempt < 3) await wait(delay);
+        }
+    }
+    return (content, repeatKey) => {
+        const now = Date.now();
+        for (const [key, at] of recent) if (now - at >= 300000) recent.delete(key);
+        if (repeatKey && recent.has(repeatKey)) return;
+        if (backlog >= 24) return; // 원본 진단은 항상 BOT_REPORT 로그에도 기록된다.
+        if (repeatKey) recent.set(repeatKey, now);
+        backlog++;
+        const when = new Date(now).toLocaleString('ko-KR', {timeZone:'Asia/Seoul'});
+        queue = queue.then(() => deliver(('**디스코드 봇 상태** · ' + when + ' (한국시간)\n' + content).slice(0,1950)))
+            .catch(error => console.error('alert_delivery_failed', error.name)).finally(() => {backlog--;});
+    };
+}
+
+function explainBotError(issue) {
+    if (issue.code === 'TokenInvalid' || (issue.action === 'Discord' && issue.code === '4004')) return '디스코드 로그인 인증 실패. Railway의 DISCORD_TOKEN 설정을 확인하세요.';
+    if (issue.code === '4014' && issue.action === 'Discord') return '디스코드가 봇의 게이트웨이 인텐트를 허용하지 않았습니다.';
+    if (issue.code === '50013' || issue.code === '50001') return '디스코드가 이 작업의 권한 또는 접근을 거부했습니다.';
+    if (issue.code === '10062') return '디스코드에서 이 버튼 또는 명령 요청을 찾을 수 없습니다.' +
+        (!issue.acknowledged && issue.ageMs >= 3000 ? ' 오류 확인 시 이미 최초 응답 기한 3초가 지났습니다.' : '');
+    if (issue.waitingMs >= 60000) return '봇은 실행 중이며, 아래 작업에서 ' + Math.floor(issue.waitingMs / 1000) + '초 이상 결과를 기다리고 있습니다.';
+    if (issue.action === 'Discord' && issue.stage === '연결 끊김') return '봇 프로세스는 실행 중이며 디스코드 연결이 끊겼습니다.';
+    if (issue.stage === '로그인') return '디스코드 로그인에 실패했습니다. 확인된 오류 코드는 아래와 같습니다.';
+    return '봇이 아래 작업을 처리하던 중 오류를 기록했습니다.';
+}
+
 function startSupervisor() {
+    // 로컬 실행에서는 기존 봇과 같은 .env를 사용한다. Railway는 서비스 변수를 주입한다.
+    if (!process.env.DISCORD_TOKEN && require('node:fs').existsSync('.env')) require('dotenv').config();
+    const notify = discordNoticeSender(process.env.DISCORD_TOKEN, process.env.ALERT_WEBHOOK_URL);
     const {fork} = require('node:child_process');
     const worker = fork(__filename, [...process.argv.slice(2), WORKER_FLAG], {
         stdio: ['inherit', 'inherit', 'inherit', 'ipc']
@@ -17,6 +104,13 @@ function startSupervisor() {
     let snapshot = null;
     let paused = false;
     let stopping = false;
+    let offlineSince = null;
+    let offlineReported = false;
+    let lastReportedIssue = null;
+    function lastStageText() {
+        const stage = snapshot?.lastStage;
+        return stage ? '\n마지막 관측 작업: ' + stage.action + ' / ' + stage.stage : '';
+    }
     function report(kind, detail = {}) {
         console.log(JSON.stringify({tag: 'BOT_REPORT', kind, time: new Date().toISOString(),
             workerPid: worker.pid, lastSeen: snapshot ? new Date(lastSeen).toISOString() : null,
@@ -27,6 +121,11 @@ function startSupervisor() {
         if (!stopping && !paused && silenceMs >= 60_000) {
             paused = true;
             report('봇 상태 신호 60초 이상 없음', {silenceMs});
+            notify('감시 프로세스는 실행 중입니다. 봇의 상태 신호가 60초 이상 끊겼습니다. 내부 정지나 과부하 등 세부 원인은 확인되지 않았습니다.' + lastStageText());
+        }
+        if (!stopping && !paused && offlineSince !== null && !offlineReported && Date.now() - offlineSince >= 60_000) {
+            offlineReported = true;
+            notify('봇은 상태 신호를 계속 보내지만 디스코드 연결이 60초 이상 준비되지 않았습니다.');
         }
     }, 5_000);
     worker.on('message', message => {
@@ -34,13 +133,29 @@ function startSupervisor() {
         const previousSeen = lastSeen;
         lastSeen = Date.now();
         snapshot = message.state;
+        if (!snapshot.discordReady) {
+            offlineSince ??= lastSeen;
+        } else {
+            if (offlineReported && !stopping) notify('디스코드 연결이 복구됐습니다.');
+            offlineSince = null;
+            offlineReported = false;
+        }
+        const issue = snapshot.issue;
+        if (!stopping && issue && issue.reportId !== lastReportedIssue) {
+            lastReportedIssue = issue.reportId;
+            notify(explainBotError(issue) + '\n작업: ' + issue.action + ' / ' + issue.stage +
+                '\n오류 코드: ' + issue.code + ' · 오류 번호: ' + issue.reportId,
+                [issue.action, issue.stage, issue.code].join('/'));
+        }
         if (paused) {
             paused = false;
             report('봇 상태 신호 복구', {silenceMs: lastSeen - previousSeen});
+            if (!stopping) notify('봇의 상태 신호가 다시 들어왔습니다.');
         }
     });
     worker.on('error', error => {
         report('봇 프로세스 오류', {code: error.code, message: error.message});
+        if (!stopping) notify('봇 프로세스를 실행하거나 제어하는 중 오류가 발생했습니다. 코드: ' + (error.code || error.name));
         if (!worker.pid) {
             clearInterval(timer);
             process.exitCode = 1;
@@ -49,6 +164,8 @@ function startSupervisor() {
     worker.once('exit', (code, signal) => {
         clearInterval(timer);
         report(stopping ? '서비스 종료 요청으로 봇 종료' : '봇 프로세스 종료', {code, signal});
+        if (!stopping) notify('봇 프로세스가 종료됐습니다. 종료 코드: ' + (code ?? '없음') +
+            ' · 종료 신호: ' + (signal || '없음') + lastStageText());
         process.exitCode = stopping ? 0 : (code ?? 1);
     });
     for (const signal of ['SIGTERM', 'SIGINT']) {
@@ -147,6 +264,7 @@ function startBot() {
         if (!process.connected || !process.send) return;
         const job = overdueJobs()[0] || activeJobs.values().next().value;
         const state = {run: DIAG_RUN, discordReady: client.isReady(), lastScheduleSuccess,
+            issue: recentIncidents[0] || null,
             currentStage: job ? job.action + ' / ' + job.stage : null, lastStage,
             lastReportId: recentIncidents[0]?.reportId || null,
             rssMB: Math.round(process.memoryUsage().rss / 1048576)};
@@ -920,6 +1038,7 @@ function startBot() {
     sendStatus();
     diagnostic('discord_login_begin');
     client.login(process.env.DISCORD_TOKEN).catch(error => {
+        recordIncident('Discord', '로그인', error);
         console.error('discord_login_failed', error);
         process.exitCode = 1;
         client.destroy();
