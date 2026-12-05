@@ -2,6 +2,7 @@
 const ALERT_CHANNEL_ID = '1519650512243261460';
 const WORKER_FLAG = '--schedule-bot-worker';
 if (process.argv.includes(WORKER_FLAG) && process.send) {
+    // 감시 프로세스가 사라지면 고아 봇이 남아 이중 로그인하지 않도록 한다.
     process.once('disconnect', () => process.exit(1));
     startBot();
 } else {
@@ -917,7 +918,7 @@ function startBot() {
                     permissionOverwrites: [
                         { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
                         { id: config.roleId, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
-                        { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels] }
+                        { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ManageMessages] }
                     ],
                 });
 
@@ -928,10 +929,11 @@ function startBot() {
                         .setStyle(ButtonStyle.Danger)
                 );
 
-                await targetChannel.send({
+                const closeMsg = await targetChannel.send({
                     content: `📢 **${config.displayName}** 채널이 생성되었습니다!\n현재 해당 방의 관전 역할을 부여받은 인원만 이 채널을 볼 수 있습니다.\n\n**[안내]** 관전 및 게임이 모두 완전히 끝나면 아래 버튼을 눌러 방을 폭파해 주세요.`,
                     components: [closeRow]
                 });
+                await closeMsg.pin().catch(err => console.warn('관전 종료 메시지 고정 실패:', err));
             }
 
             let responseText = "";
