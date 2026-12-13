@@ -391,6 +391,7 @@ function startBot() {
 
     // 연도 없는 제목은 게시글 생성일(한국시간)과 가까운 연도로 고정한다.
     const DATE_PATTERN = /(?<![\d:])(?:(?:(\d{4}|\d{2})\s*년\s*|(\d{4})[./-]\s*))?(\d{1,2})(?:\s*월\s*|\s*[./-]\s*|\s+(?!\d{1,2}\s*(?:월|[./-])\s*\d))(\d{1,2})(?!\d)(?:일)?/g;
+    const WEEKDAY_NAMES = ['일', '월', '화', '수', '목', '금', '토'];
     const SEOUL_DAY = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit'
     });
@@ -423,7 +424,8 @@ function startBot() {
         }
         const check = new Date(Date.UTC(year, month - 1, day));
         if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null;
-        return {month, day, key: dayKey({year, month, day}), raw: match[0], index: match.index};
+        const weekday = WEEKDAY_NAMES[check.getUTCDay()];
+        return {month, day, weekday, key: dayKey({year, month, day}), raw: match[0], index: match.index};
     }
     const MARAM_PATTERN = /[(\[][\s]*(?:마감|완료)[\s]*[)\]]|(?:마감|완료)/g;
     const ILHYEOP_PATTERN = /[(\[][\s]*(?:일협|일정협의)[\s]*[)\]]|(?:일협|일정협의)/g;
@@ -615,16 +617,25 @@ function startBot() {
                 const url = `https://discord.com/channels/${thread.guildId}/${thread.id}`;
                 let sortKey;
                 let displayTitlePrefix = "";
-                let cleanedTitle = date ? title.slice(0, date.index) + ' ' + title.slice(date.index + date.raw.length) : title;
+                const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+                let cleanedTitle = title;
+                if (date) {
+                    const beforeDate = title.slice(0, date.index);
+                    const afterRaw = title.slice(date.index + date.raw.length);
+                    const afterDate = afterRaw
+                        .replace(/^\.(?!\d)/, '')
+                        .replace(/^\s*[([]?\s*(?:월|화|수|목|금|토|일)(?:요일)?\s*[)\]]?/, '');
+                    cleanedTitle = `${beforeDate} ${afterDate}`;
+                }
+
                 cleanedTitle = cleanedTitle.replace(MARAM_PATTERN, '').replace(ILHYEOP_PATTERN, '');
 
                 // 저녁, 밤, 새벽 키워드 및 '반'까지 매칭하도록 정규식 개선
                 const timeMatch = title.match(/(?:(오전|오후|저녁|밤|새벽|am|pm|AM|PM)\s*)?([0-2]?\d)[:시](?!\s*간)(?:\s*([0-5]\d)분?|\s*(반))?/);
 
                 if (date) {
-                    const {month, day} = date;
-                    const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
+                    const {month, day, weekday} = date;
                     let hour = 99;   // 시간이 없으면 해당 날짜의 맨 뒤로 보내기 위한 기본값
                     let minute = 99;
 
@@ -648,25 +659,33 @@ function startBot() {
                                 hour = 0;
                             }
                         }
-                        cleanedTitle = cleanedTitle.replace(new RegExp(`[\\s\\[\\(]*${escapeRegExp(timeMatch[0])}[\\s\\]\\)]*`, 'g'), ' ');
+                        cleanedTitle = cleanedTitle.replace(
+                            new RegExp(`(?:^|[\\s/|,\\-~(\\[])+${escapeRegExp(timeMatch[0])}(?=$|[\\s/|,\\-~)\\]])`, 'g'),
+                            ' '
+                        );
                     }
 
                     sortKey = { date: date.key, hour, minute };
 
                     cleanedTitle = cleanedTitle.replace(/(?:월|화|수|목|금|토|일)요일/g, ' ');
-                    displayTitlePrefix = `**[${month}/${day}]** ｜ ${timeMatch ? `\`${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}\` ` : ''}`;
+                    displayTitlePrefix = `**[${month}/${day}](${weekday})** ｜ ${timeMatch ? `\`${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}\` ` : ''}`;
                 } else {
                     sortKey = { date: Infinity, hour: 99, minute: 99 };
                     displayTitlePrefix = '**[일협]** ｜ ';
                 }
 
-                cleanedTitle = cleanedTitle.replace(/[\[\(]\s*오프\s*[\]\)]/g, '___OFFLINE___')
-                                           .replace(/오프/g, '___OFFLINE___')
-                                           .replace(/[\[\(][\s/,\-~]*[\]\)]/g, ' ')
-                                           .replace(/[\[\(\]\)]/g, ' ')
-                                           .replace(/___OFFLINE___/g, '[오프]')
-                                           .replace(/^[\]\)/\-,\s|?]+|[\[\(/\-,\s|?]+$/g, '')
-                                           .replace(/\s+/g, ' ').trim();
+                cleanedTitle = cleanedTitle
+                    .replace(/[\[\(]\s*오프\s*[\]\)]/g, '___OFFLINE___')
+                    .replace(/\b오프\b|오프(?=\s*[/|,\-)\]]|$)/g, '___OFFLINE___')
+                    .replace(/[\[\(][^\]\)\w가-힣A-Za-z0-9_]*[\]\)]/g, ' ')
+                    .replace(/[\[\(\]\)]/g, ' ')
+                    .replace(/(?:^|\s)[./]+(?=\s|$)/g, ' ')
+                    .replace(/(\s*\/\s*){2,}/g, ' / ')
+                    .replace(/^\s*\/\s*|\s*\/\s*$/g, '')
+                    .replace(/___OFFLINE___/g, '[오프]')
+                    .replace(/^[\]\)/\-.,\s|?]+|[\[\(/\-.,\s|?]+$/g, '')
+                    .replace(/\s+/g, ' ')
+                    .trim();
 
                 // Keep each entry on one line with a separate navigation link.
                 const linkTitle = cleanedTitle.replace(/[\\\[\]`*_~|]/g, char => '\\' + char) || '제목 없음';
