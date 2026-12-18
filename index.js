@@ -253,7 +253,7 @@ function startBot() {
             GatewayIntentBits.MessageContent,
             GatewayIntentBits.GuildMembers,
         ],
-        partials: [Partials.Channel, Partials.ThreadMember],
+        partials: [Partials.Channel, Partials.ThreadMember, Partials.Message],
     });
 
     // 진행 중인 작업은 단계가 바뀔 때마다 시간을 새로 잰다.
@@ -581,7 +581,129 @@ function startBot() {
     // ================= [ 공지사항 현황판 자동 갱신 로직 ] =================
     let isUpdatingSchedule = false;
     let hasPendingScheduleUpdate = false;
+    let pendingScheduleReason = null;
     let scheduleUpdateTimer = null;
+    const recentlyArchivedByBot = new Map(); // threadId -> { archived, at }
+    const ARCHIVE_ECHO_WINDOW_MS = 10_000;
+    const STARTER_FETCH_CONCURRENCY = 4;
+
+    const BOARD_SECTIONS = [
+        { key: 'murderSchedule', title: '🩸 머미 일정', bannerFile: 'murder-schedule.png', emptyMsg: '등록된 일정이 없습니다.' },
+        { key: 'murderRecruiting', title: '🔎 머미 모집 중', bannerFile: 'murder-recruiting.png', emptyMsg: '진행 중인 모집이 없습니다.' },
+        { key: 'otherSchedule', title: '🚀 기타 일정', bannerFile: 'other-schedule.png', emptyMsg: '등록된 일정이 없습니다.' },
+        { key: 'otherRecruiting', title: '🌱 기타 모집 중', bannerFile: 'other-recruiting.png', emptyMsg: '진행 중인 모집이 없습니다.' }
+    ];
+
+    function cleanupArchiveEchoGuard(now = Date.now()) {
+        for (const [id, entry] of recentlyArchivedByBot) {
+            if (now - entry.at >= ARCHIVE_ECHO_WINDOW_MS) recentlyArchivedByBot.delete(id);
+        }
+    }
+
+    async function isStarterMessageMissing(thread) {
+        try {
+            const starter = await thread.fetchStarterMessage();
+            if (!starter) return true;
+            const content = (starter.content || '').trim();
+            const isEmpty = !content && starter.embeds.length === 0 && starter.attachments.size === 0;
+            if (isEmpty && starter.system) return true;
+            return false;
+        } catch (error) {
+            if (error?.code === 10008 || error?.code === 10003) return true;
+            throw error;
+        }
+    }
+
+    async function mapWithConcurrency(items, limit, worker) {
+        const results = new Array(items.length);
+        let cursor = 0;
+        const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+            while (cursor < items.length) {
+                const idx = cursor++;
+                results[idx] = await worker(items[idx], idx);
+            }
+        });
+        await Promise.all(runners);
+        return results;
+    }
+
+    function buildSectionPages(list, emptyMsg) {
+        const pages = [];
+        let body = '';
+        for (const [i, post] of list.entries()) {
+            const line = `${i + 1}. ${post.text}`;
+            if (body && body.length + line.length + 1 > 1900) {
+                pages.push(body);
+                body = '';
+            }
+            body += (body ? '\n' : '') + line;
+        }
+        pages.push(body || `*${emptyMsg}*`);
+        return pages.map((page, i) => page + (i === pages.length - 1 ? '\n\n\u200B' : ''));
+    }
+
+    function parseExistingBoardSlots(fetchedMessages, botId) {
+        const own = [...fetchedMessages.values()]
+            .filter(msg => msg.author.id === botId)
+            .sort((a, b) => a.createdTimestamp - b.createdTimestamp || a.id.localeCompare(b.id));
+
+        const bannerByFile = new Map();
+        const sectionPages = new Map(BOARD_SECTIONS.map(s => [s.title, []]));
+        let refreshMessage = null;
+        const extras = [];
+        let currentSectionTitle = null;
+
+        for (const msg of own) {
+            const hasRefreshButton = msg.components?.some(row =>
+                row.components?.some(comp => comp.customId === 'btn_refresh_schedule')
+            );
+            if (hasRefreshButton) {
+                if (!refreshMessage) refreshMessage = msg;
+                else extras.push(msg);
+                continue;
+            }
+
+            const attachment = msg.attachments?.first();
+            const matchedSection =
+                (attachment && BOARD_SECTIONS.find(s => s.bannerFile === attachment.name)) ||
+                BOARD_SECTIONS.find(s => msg.content?.trim() === `### ${s.title}`);
+
+            if (matchedSection) {
+                currentSectionTitle = matchedSection.title;
+                if (!bannerByFile.has(matchedSection.bannerFile)) {
+                    bannerByFile.set(matchedSection.bannerFile, msg);
+                } else {
+                    extras.push(msg);
+                }
+                continue;
+            }
+
+            if (currentSectionTitle && sectionPages.has(currentSectionTitle)) {
+                sectionPages.get(currentSectionTitle).push(msg);
+            } else {
+                extras.push(msg);
+            }
+        }
+
+        return { own, bannerByFile, sectionPages, refreshMessage, extras };
+    }
+
+    async function deleteMessagesSafely(textChannel, messages) {
+        if (!messages.length) return;
+        const unique = [...new Map(messages.map(m => [m.id, m])).values()];
+        const cutoff = Date.now() - 14 * 86400000 + 60000;
+        const newer = unique.filter(m => m.createdTimestamp > cutoff);
+        if (newer.length >= 2) {
+            await textChannel.bulkDelete(newer.map(m => m.id), true).catch(() => null);
+        } else if (newer.length === 1) {
+            await newer[0].delete().catch(error => { if (error.code !== 10008) throw error; });
+        }
+        const newerIds = new Set(newer.map(m => m.id));
+        for (const msg of unique) {
+            if (newerIds.has(msg.id)) continue;
+            await msg.delete().catch(error => { if (error.code !== 10008) throw error; });
+        }
+    }
 
     let diagnosticScheduleSequence = 0;
     async function updateAnnouncementBoard(reason = 'unspecified') {
@@ -589,6 +711,7 @@ function startBot() {
         if (isUpdatingSchedule) {
             diagnostic('schedule_queued', {reason});
             hasPendingScheduleUpdate = true;
+            pendingScheduleReason = reason;
             return {status: 'queued'};
         }
         isUpdatingSchedule = true;
@@ -603,13 +726,15 @@ function startBot() {
             const textChannel = await client.channels.fetch(ANNOUNCEMENT_TEXT_ID);
             if (!textChannel) throw new Error('공지 채널을 찾을 수 없습니다.');
 
-            const murderScheduleList = [];
-            const murderRecruitingList = [];
-            const otherScheduleList = [];
-            const otherRecruitingList = [];
+            const sectionLists = {
+                murderSchedule: [],
+                murderRecruiting: [],
+                otherSchedule: [],
+                otherRecruiting: []
+            };
             const now = Date.now();
-
             const today = dayKey(seoulDate(now));
+
             const processThread = (thread, date, scheduleArr, recruitingArr) => {
                 const title = thread.name;
                 if (title.includes("펑")) return;
@@ -636,7 +761,7 @@ function startBot() {
 
                 if (date) {
                     const {month, day, weekday} = date;
-                    let hour = 99;   // 시간이 없으면 해당 날짜의 맨 뒤로 보내기 위한 기본값
+                    let hour = 99;
                     let minute = 99;
 
                     if (timeMatch) {
@@ -687,7 +812,6 @@ function startBot() {
                     .replace(/\s+/g, ' ')
                     .trim();
 
-                // Keep each entry on one line with a separate navigation link.
                 const linkTitle = cleanedTitle.replace(/[\\\[\]`*_~|]/g, char => '\\' + char) || '제목 없음';
                 const lastTouchTime = thread.editedTimestamp || thread.createdTimestamp;
                 const newBadge = now - lastTouchTime < 24 * 60 * 60 * 1000 ? ' ⭐NEW⭐' : '';
@@ -702,12 +826,15 @@ function startBot() {
             let archiveIssue;
             const changeArchive = async (thread, archived) => {
                 try {
+                    recentlyArchivedByBot.set(thread.id, { archived, at: Date.now() });
                     await thread.edit({archived});
                     diagnostic('schedule_archive_change', {threadId: thread.id, archived, updateId});
                 } catch (error) {
+                    recentlyArchivedByBot.delete(thread.id);
                     archiveIssue = recordIncident(job.action, job.stage, error, {threadId: thread.id, updateId});
                 }
             };
+
             const fetchAndProcessThreads = async (forumId, label, scheduleArr, recruitingArr) => {
                 setStage(job, label + ' 포럼 조회');
                 const forum = await client.channels.fetch(forumId);
@@ -715,6 +842,8 @@ function startBot() {
                 setStage(job, label + ' 활성 글 조회');
                 const active = await forum.threads.fetchActive();
                 const seen = new Set();
+                const activeCandidates = [];
+
                 for (const thread of active.threads.values()) {
                     seen.add(thread.id);
                     if (thread.name.includes('펑')) continue;
@@ -723,84 +852,57 @@ function startBot() {
                         setStage(job, label + ' 지난 글 보관');
                         await changeArchive(thread, true);
                     } else {
-                        processThread(thread, date, scheduleArr, recruitingArr);
+                        activeCandidates.push({ thread, date });
                     }
                 }
+
+                setStage(job, label + ' 활성 글 원본 확인');
+                const activeChecks = await mapWithConcurrency(activeCandidates, STARTER_FETCH_CONCURRENCY, async item => ({
+                    ...item,
+                    missing: await isStarterMessageMissing(item.thread)
+                }));
+                for (const { thread, date, missing } of activeChecks) {
+                    if (!missing) processThread(thread, date, scheduleArr, recruitingArr);
+                }
+
                 setStage(job, label + ' 보관 글 조회');
                 const archived = await forum.threads.fetchArchived({limit: 20});
+                const archivedCandidates = [];
                 for (const thread of archived.threads.values()) {
                     if (seen.has(thread.id) || thread.name.includes('펑')) continue;
                     const date = readScheduleDate(thread);
                     if (!date || date.key < today) continue;
+                    archivedCandidates.push({ thread, date });
+                }
+
+                setStage(job, label + ' 예정 글 원본 확인');
+                const archivedChecks = await mapWithConcurrency(archivedCandidates, STARTER_FETCH_CONCURRENCY, async item => ({
+                    ...item,
+                    missing: await isStarterMessageMissing(item.thread)
+                }));
+                for (const { thread, date, missing } of archivedChecks) {
+                    if (missing) continue;
                     setStage(job, label + ' 예정 글 보관 해제');
                     await changeArchive(thread, false);
                     processThread(thread, date, scheduleArr, recruitingArr);
                 }
             };
-            await fetchAndProcessThreads(MAIN_FORUM_ID, '머미', murderScheduleList, murderRecruitingList);
-            await fetchAndProcessThreads(OTHER_FORUM_ID, '기타', otherScheduleList, otherRecruitingList);
+
+            await fetchAndProcessThreads(MAIN_FORUM_ID, '머미', sectionLists.murderSchedule, sectionLists.murderRecruiting);
+            await fetchAndProcessThreads(OTHER_FORUM_ID, '기타', sectionLists.otherSchedule, sectionLists.otherRecruiting);
 
             const sortFunction = (a, b) => {
                 if (a.sortKey.date !== b.sortKey.date) return a.sortKey.date - b.sortKey.date;
                 return a.sortKey.hour - b.sortKey.hour || a.sortKey.minute - b.sortKey.minute;
             };
 
-            murderScheduleList.sort(sortFunction);
-            murderRecruitingList.sort(sortFunction);
-            otherScheduleList.sort(sortFunction);
-            otherRecruitingList.sort(sortFunction);
+            for (const key of Object.keys(sectionLists)) {
+                sectionLists[key].sort(sortFunction);
+            }
 
             setStage(job, '기존 공지 조회');
             const fetched = await textChannel.messages.fetch({ limit: 100 });
-            diagnostic('schedule_delete_begin', {updateId, count: fetched.size});
-            setStage(job, '기존 공지 삭제');
-            // 2주 이상 된 공지는 Discord 일괄 삭제 대상에서 제외된다.
-            const own = fetched.filter(message => message.author.id === client.user.id);
-            const cutoff = Date.now() - 14 * 86400000 + 60000;
-            const newer = own.filter(message => message.createdTimestamp > cutoff);
-            if (newer.size) await textChannel.bulkDelete(newer);
-            for (const message of own.values()) {
-                if (!newer.has(message.id)) await message.delete();
-            }
-            diagnostic('schedule_write_begin', {updateId});
-
-            // Send the image first so the category heading appears above its entries.
-            const sendSection = async (title, list, bannerFile, emptyMsg) => {
-                setStage(job, title + ' 게시');
-                const bannerPath = diagPath.join(__dirname, 'assets', 'headers', bannerFile);
-                if (diagFs.existsSync(bannerPath)) {
-                    await textChannel.send({
-                        files: [{ attachment: bannerPath, name: bannerFile, description: title }],
-                        allowedMentions: { parse: [] }
-                    });
-                } else {
-                    console.warn('schedule_banner_missing', bannerFile);
-                    await textChannel.send({ content: `### ${title}`, allowedMentions: { parse: [] } });
-                }
-                const pages = [];
-                let body = '';
-                for (const [i, post] of list.entries()) {
-                    const line = `${i + 1}. ${post.text}`;
-                    if (body && body.length + line.length + 1 > 1900) {
-                        pages.push(body);
-                        body = '';
-                    }
-                    body += (body ? '\n' : '') + line;
-                }
-                pages.push(body || `*${emptyMsg}*`);
-                for (const [i, page] of pages.entries()) {
-                    await textChannel.send({
-                        content: page + (i === pages.length - 1 ? '\n\n\u200B' : ''),
-                        allowedMentions: { parse: [] },
-                        flags: 4 // Suppress link previews while keeping navigation links clickable.
-                    });
-                }
-            };
-
-            await sendSection('🩸 머미 일정', murderScheduleList, 'murder-schedule.png', '등록된 일정이 없습니다.');
-            await sendSection('🔎 머미 모집 중', murderRecruitingList, 'murder-recruiting.png', '진행 중인 모집이 없습니다.');
-            await sendSection('🚀 기타 일정', otherScheduleList, 'other-schedule.png', '등록된 일정이 없습니다.');
-            await sendSection('🌱 기타 모집 중', otherRecruitingList, 'other-recruiting.png', '진행 중인 모집이 없습니다.');
+            const slots = parseExistingBoardSlots(fetched, client.user.id);
 
             const refreshRow = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
@@ -808,13 +910,96 @@ function startBot() {
                     .setLabel('🔄 일정 새로고침')
                     .setStyle(ButtonStyle.Secondary)
             );
+            const refreshText = '-# (바로가기)를 누르면 원본 글로 이동합니다.';
 
-            setStage(job, '새로고침 버튼 게시');
-            await textChannel.send({
-                content: '-# (바로가기)를 누르면 원본 글로 이동합니다.',
-                components: [refreshRow],
-                allowedMentions: {parse: []}
-            });
+            // 모든 섹션의 새 페이지 텍스트를 먼저 계산
+            const plannedSections = BOARD_SECTIONS.map(section => ({
+                section,
+                pages: buildSectionPages(sectionLists[section.key], section.emptyMsg)
+            }));
+
+            // 배너·페이지 수·새로고침 버튼이 모두 기존과 1:1로 맞는지 확인
+            const canEditInPlace =
+                slots.extras.length === 0 &&
+                Boolean(slots.refreshMessage) &&
+                plannedSections.every(({ section, pages }) => {
+                    const hasBanner = slots.bannerByFile.has(section.bannerFile);
+                    const existingPages = slots.sectionPages.get(section.title) || [];
+                    return hasBanner && existingPages.length === pages.length;
+                });
+
+            const repostAll = async () => {
+                setStage(job, '기존 공지 전체 삭제');
+                await deleteMessagesSafely(textChannel, slots.own);
+
+                for (const { section, pages } of plannedSections) {
+                    setStage(job, section.title + ' 게시');
+                    const bannerPath = diagPath.join(__dirname, 'assets', 'headers', section.bannerFile);
+                    if (diagFs.existsSync(bannerPath)) {
+                        await textChannel.send({
+                            files: [{ attachment: bannerPath, name: section.bannerFile, description: section.title }],
+                            allowedMentions: { parse: [] }
+                        });
+                    } else {
+                        console.warn('schedule_banner_missing', section.bannerFile);
+                        await textChannel.send({ content: `### ${section.title}`, allowedMentions: { parse: [] } });
+                    }
+                    for (const page of pages) {
+                        await textChannel.send({
+                            content: page,
+                            allowedMentions: { parse: [] },
+                            flags: 4
+                        });
+                    }
+                }
+
+                setStage(job, '새로고침 버튼 게시');
+                await textChannel.send({
+                    content: refreshText,
+                    components: [refreshRow],
+                    allowedMentions: { parse: [] }
+                });
+            };
+
+            if (!canEditInPlace) {
+                diagnostic('schedule_repost_all', {
+                    updateId,
+                    existingCount: slots.own.length,
+                    extras: slots.extras.length
+                });
+                await repostAll();
+            } else {
+                diagnostic('schedule_edit_in_place', { updateId, existingCount: slots.own.length });
+                try {
+                    for (const { section, pages } of plannedSections) {
+                        setStage(job, section.title + ' 수정');
+                        const existingPages = slots.sectionPages.get(section.title);
+                        for (let i = 0; i < pages.length; i++) {
+                            await existingPages[i].edit({
+                                content: pages[i],
+                                allowedMentions: { parse: [] },
+                                flags: 4
+                            });
+                        }
+                    }
+
+                    setStage(job, '새로고침 버튼 수정');
+                    await slots.refreshMessage.edit({
+                        content: refreshText,
+                        components: [refreshRow],
+                        allowedMentions: { parse: [] }
+                    });
+                } catch (error) {
+                    if (error?.code === 10008) {
+                        // 수정 도중 누군가 메시지를 지웠다면 안전하게 전체 재게시
+                        diagnostic('schedule_edit_fallback_repost', { updateId, code: error.code });
+                        await repostAll();
+                    } else {
+                        throw error;
+                    }
+                }
+            }
+
             if (archiveIssue) {
                 outcome = 'partial';
                 return {status: outcome, reportId: archiveIssue};
@@ -831,13 +1016,15 @@ function startBot() {
             diagnostic('schedule_end', {updateId, reason, outcome, elapsedMs: Date.now() - started, pending: hasPendingScheduleUpdate});
             isUpdatingSchedule = false;
             if (hasPendingScheduleUpdate) {
+                const queuedReason = pendingScheduleReason || 'pending_after_previous_update';
                 hasPendingScheduleUpdate = false;
-                setTimeout(() => updateAnnouncementBoard('pending_after_previous_update').catch(console.error), 1000);
+                pendingScheduleReason = null;
+                setTimeout(() => updateAnnouncementBoard(`pending:${queuedReason}`).catch(console.error), 1500);
             }
         }
     }
 
-    // ================= [ 스레드 이벤트 리스너 ] =================
+    // ================= [ 스레드/원본 메시지 이벤트 리스너 ] =================
     function requestScheduleUpdate(reason) {
         diagnostic('schedule_debounce', {reason, replacedTimer: Boolean(scheduleUpdateTimer)});
         if (scheduleUpdateTimer) clearTimeout(scheduleUpdateTimer);
@@ -845,10 +1032,26 @@ function startBot() {
     }
 
     const watchChannels = [MAIN_FORUM_ID, OTHER_FORUM_ID];
+    function isBotArchiveEcho(before, after) {
+        if (!after?.id) return false;
+        cleanupArchiveEchoGuard();
+        const guard = recentlyArchivedByBot.get(after.id);
+        if (!guard) return false;
+        const archiveChanged = before ? before.archived !== after.archived : true;
+        const nameChanged = before ? before.name !== after.name : false;
+        const tagsChanged = before ? JSON.stringify(before.appliedTags || []) !== JSON.stringify(after.appliedTags || []) : false;
+        if (archiveChanged && !nameChanged && !tagsChanged && after.archived === guard.archived) {
+            diagnostic('thread_event_ignored_bot_archive', {threadId: after.id, archived: after.archived});
+            return true;
+        }
+        return false;
+    }
+
     function handleThreadEvent(thread, event = 'unknown', before = null) {
         if (!thread) return;
         const parentId = thread.parentId || thread.parent?.id;
         if (watchChannels.includes(parentId)) {
+            if (event === 'threadUpdate' && isBotArchiveEcho(before, thread)) return;
             diagnostic('thread_event', {event, threadId: thread.id, parentId,
                 archivedBefore: before?.archived, archivedAfter: thread.archived, nameChanged: before ? before.name !== thread.name : null});
             requestScheduleUpdate(`${event}:${thread.id}`);
@@ -858,6 +1061,14 @@ function startBot() {
     client.on('threadCreate', thread => handleThreadEvent(thread, 'threadCreate'));
     client.on('threadUpdate', (b, a) => handleThreadEvent(a, 'threadUpdate', b));
     client.on('threadDelete', thread => handleThreadEvent(thread, 'threadDelete'));
+    client.on('messageDelete', message => {
+        const channel = message?.channel;
+        const parentId = channel?.parentId;
+        if (channel?.isThread?.() && watchChannels.includes(parentId) && message.id === channel.id) {
+            diagnostic('starter_message_deleted', {threadId: channel.id, parentId});
+            requestScheduleUpdate(`starterDelete:${channel.id}`);
+        }
+    });
 
     // ================= [ 상호작용 통합 처리 ] =================
     function scheduleSpectateStatus(guild) {
