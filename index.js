@@ -87,6 +87,9 @@ function explainBotError(issue) {
     if (issue.code === '50013' || issue.code === '50001') return '디스코드가 이 작업의 권한 또는 접근을 거부했습니다.';
     if (issue.code === '10062') return '디스코드에서 이 버튼 또는 명령 요청을 찾을 수 없습니다.' +
         (!issue.acknowledged && issue.ageMs >= 3000 ? ' 오류 확인 시 이미 최초 응답 기한 3초가 지났습니다.' : '');
+    if (issue.code === '10008') return '수정하거나 삭제하려는 메시지를 디스코드에서 찾을 수 없습니다.';
+    if (['ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN'].includes(issue.code)) return '네트워크 연결이 일시적으로 불안정하거나 시간 초과됐습니다. (보통 자동 복구됨)';
+    if (issue.action === 'Discord' && issue.stage === '게이트웨이') return '디스코드 실시간 연결(게이트웨이) 중 일시적 오류가 발생했습니다. 추가 연결 끊김 알림이 없으면 자동 복구됩니다.';
     if (issue.waitingMs >= 60000) return '봇은 실행 중이며, 아래 작업에서 ' + Math.floor(issue.waitingMs / 1000) + '초 이상 결과를 기다리고 있습니다.';
     if (issue.action === 'Discord' && issue.stage === '연결 끊김') return '봇 프로세스는 실행 중이며 디스코드 연결이 끊겼습니다.';
     if (issue.stage === '로그인') return '디스코드 로그인에 실패했습니다. 확인된 오류 코드는 아래와 같습니다.';
@@ -144,8 +147,9 @@ function startSupervisor() {
         const issue = snapshot.issue;
         if (!stopping && issue && issue.reportId !== lastReportedIssue) {
             lastReportedIssue = issue.reportId;
+            const detailLine = issue.detail ? '\n상세 내용: `' + issue.detail + '`' : '';
             notify(explainBotError(issue) + '\n작업: ' + issue.action + ' / ' + issue.stage +
-                '\n오류 코드: ' + issue.code + ' · 오류 번호: ' + issue.reportId,
+                '\n오류 코드: ' + issue.code + ' · 오류 번호: ' + issue.reportId + detailLine,
                 [issue.action, issue.stage, issue.code].join('/'));
         }
         if (paused) {
@@ -294,7 +298,9 @@ function startBot() {
     function recordIncident(action, stage, error, context = {}) {
         const reportId = diagCrypto.randomUUID().slice(0, 13);
         const code = String(error.code ?? error.name ?? 'Error').slice(0, 60);
-        const event = {reportId, action, stage, code, at: Date.now(), ...context};
+        // 토큰 등을 가리고 한 줄로 정리해 최대 200자까지 저장 (백틱은 디스코드 서식 깨짐 방지용 치환)
+        const detail = diagRedact(error.message || '').replace(/`/g, "'").replace(/\s+/g, ' ').trim().slice(0, 200);
+        const event = {reportId, action, stage, code, detail, at: Date.now(), ...context};
         recentIncidents.unshift(event);
         if (recentIncidents.length > 10) recentIncidents.pop();
         diagnostic('incident', {tag: 'BOT_REPORT', ...event, message: error.message, stack: error.stack});
